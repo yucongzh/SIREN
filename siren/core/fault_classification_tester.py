@@ -29,6 +29,7 @@ from .data_loader.idmt_compressed_air_data_loader import IDMTCompressedAirDataLo
 from .data_loader.idmt_electric_engine_data_loader import IDMTElectricEngineDataLoader
 from .base_extractor import BaseFeatureExtractor
 from .memory_bank.classification_memory_bank import ClassificationMemoryBank
+from .probe_models import LinearProbeBackend, MLPProbeBackend
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -77,11 +78,20 @@ class FaultClassificationTester(BaseTester):
         self.extractor_name = config.get('extractor_name', 'unknown')
         self.k = config.get('k', 5)
         self.metric = config.get('metric', 'euclidean')
+        self.classifier_backend = config.get('classifier_backend', 'knn')
+        self.supported_classifier_backends = ['knn', 'linear_probe', 'mlp_probe']
         self.use_kfold = config.get('use_kfold', True)
         self.n_splits = config.get('n_splits', 5)
         self.test_size = config.get('test_size', 0.2)
         self.random_state = config.get('random_state', 42)
         self.chunk_size = config.get('chunk_size', 5000)  # 新增：分块大小配置
+        self.probe_epochs = int(config.get('probe_epochs', 100))
+        self.probe_lr = float(config.get('probe_lr', 1e-3))
+        self.probe_weight_decay = float(config.get('probe_weight_decay', 1e-4))
+        self.probe_batch_size = int(config.get('probe_batch_size', 64))
+        self.probe_patience = int(config.get('probe_patience', 10))
+        self.mlp_hidden_dim = int(config.get('mlp_hidden_dim', 512))
+        self.mlp_dropout = float(config.get('mlp_dropout', 0.2))
         
         # Validate required components
         if not self.dataset_root:
@@ -90,6 +100,11 @@ class FaultClassificationTester(BaseTester):
             raise ValueError("feature_extractor must be specified in config")
         if not isinstance(self.feature_extractor, BaseFeatureExtractor):
             raise ValueError("feature_extractor must be an instance of BaseFeatureExtractor")
+        if self.classifier_backend not in self.supported_classifier_backends:
+            raise ValueError(
+                f"classifier_backend='{self.classifier_backend}' is not supported. "
+                f"Available options: {self.supported_classifier_backends}"
+            )
         
         # Initialize components
         self.data_loader = self._create_data_loader()
@@ -98,6 +113,8 @@ class FaultClassificationTester(BaseTester):
         # Parallel extraction config (file-level, keeps extractor simple)
         # Per-channel KNN outputs flag
         self.return_per_channel_knn = bool(config.get('return_per_channel_knn', False))
+        if self.classifier_backend != 'knn' and self.return_per_channel_knn:
+            logger.warning("return_per_channel_knn is only available for classifier_backend='knn'; flag will be ignored.")
         try:
             cpu_cnt = os.cpu_count() or 4
         except Exception:
@@ -113,7 +130,10 @@ class FaultClassificationTester(BaseTester):
             )
         
         eval_mode = f"k-fold (n_splits={self.n_splits})" if self.use_kfold else f"train-test split (test_size={self.test_size})"
-        logger.info(f"Initialized FaultClassificationTester with k={self.k}, metric={self.metric}, chunk_size={self.chunk_size}, eval_mode={eval_mode}")
+        logger.info(
+            f"Initialized FaultClassificationTester with backend={self.classifier_backend}, "
+            f"k={self.k}, metric={self.metric}, chunk_size={self.chunk_size}, eval_mode={eval_mode}"
+        )
     
     def _create_data_loader(self) -> BaseDataLoader:
         """
@@ -154,6 +174,11 @@ class FaultClassificationTester(BaseTester):
         """
         # Check if LOOCV is requested
         if self.config.get('use_loocv', False):
+            if self.classifier_backend != 'knn':
+                raise NotImplementedError(
+                    "LOOCV currently supports classifier_backend='knn' only. "
+                    "Please use train-test or k-fold for linear_probe/mlp_probe."
+                )
             return self._run_loocv_evaluation()
         elif self.use_kfold:
             return self._run_kfold_evaluation()
@@ -282,35 +307,37 @@ class FaultClassificationTester(BaseTester):
             train_labels = [all_labels[i] for i in train_indices]
             y_true = [lbl for _, lbl in test_files_with_labels]
         
-        # Step 2: Store features in memory bank
-        logger.info("Storing features in memory bank...")
-        self.memory_bank.clear()
         # Standardize shapes to [channels, feature_dim]
         train_features = [self._standardize_feature_shape(f) for f in train_features]
         test_features = [self._standardize_feature_shape(f) for f in test_features]
-        self.memory_bank.batch_add(train_features, train_labels)
-        
-        # Step 3: Get test labels (prepared above)
-        logger.info("Preparing test labels...")
-        
-        # Step 4: Classify test samples using KNN
-        logger.info("Classifying test samples using KNN...")
-        y_pred = []
-        for feature in test_features:
-            # Get K nearest neighbors with unified multi-channel handling
-            nearest_labels, distances = self.memory_bank.knn_query(
-                self._standardize_feature_shape(feature), k=self.k, metric=self.metric
-            )
-            
-            # Simple majority voting
-            from collections import Counter
-            label_counts = Counter(nearest_labels)
-            predicted_label = label_counts.most_common(1)[0][0]
-            y_pred.append(predicted_label)
+
+        # Step 2/3/4: Fit backend and predict
+        logger.info("Preparing backend inputs...")
+        if self.classifier_backend == 'knn':
+            logger.info("Storing features in memory bank...")
+            self.memory_bank.clear()
+            self.memory_bank.batch_add(train_features, train_labels)
+
+            logger.info("Classifying test samples using KNN...")
+            y_pred = []
+            for feature in test_features:
+                nearest_labels, distances = self.memory_bank.knn_query(
+                    self._standardize_feature_shape(feature), k=self.k, metric=self.metric
+                )
+
+                # Simple majority voting
+                from collections import Counter
+                label_counts = Counter(nearest_labels)
+                predicted_label = label_counts.most_common(1)[0][0]
+                y_pred.append(predicted_label)
+        else:
+            logger.info(f"Training {self.classifier_backend} on frozen embeddings...")
+            y_pred = self._predict_with_probe(train_features, train_labels, test_features)
         
         # Step 5: Evaluate results
         logger.info("Evaluating classification results...")
         results = self.evaluate(y_true, y_pred)
+        results['num_train_files'] = len(train_features)
         
         # Step 6: Log results
         self.log_results(results)
@@ -485,6 +512,7 @@ class FaultClassificationTester(BaseTester):
                 'total_evaluation_time': total_loocv_time
             },
             'config': {
+                'classifier_backend': self.classifier_backend,
                 'k': self.k,
                 'metric': self.metric,
                 'use_loocv': True,
@@ -659,6 +687,63 @@ class FaultClassificationTester(BaseTester):
             else:
                 return feature.view(1, total_dim)
         raise ValueError(f"Unsupported feature tensor dimension: {feature.dim()}")
+
+    def _features_to_matrix(self, features: List[torch.Tensor]) -> np.ndarray:
+        """
+        Convert standardized [C, D] features into a 2D matrix [N, C*D] for probes.
+        """
+        rows: List[np.ndarray] = []
+        for feature in features:
+            feat_std = self._standardize_feature_shape(feature)
+            feat_np = feat_std.cpu().numpy() if isinstance(feat_std, torch.Tensor) else np.asarray(feat_std)
+            rows.append(np.asarray(feat_np, dtype=np.float32).reshape(-1))
+        return np.stack(rows, axis=0)
+
+    def _create_probe_backend(self, input_dim: int, num_classes: int):
+        """
+        Create a probe backend instance based on classifier_backend.
+        """
+        if self.classifier_backend == 'linear_probe':
+            return LinearProbeBackend(
+                max_iter=self.probe_epochs,
+                weight_decay=self.probe_weight_decay,
+                random_state=self.random_state,
+            )
+        if self.classifier_backend == 'mlp_probe':
+            return MLPProbeBackend(
+                input_dim=input_dim,
+                num_classes=num_classes,
+                hidden_dim=self.mlp_hidden_dim,
+                dropout=self.mlp_dropout,
+                epochs=self.probe_epochs,
+                lr=self.probe_lr,
+                weight_decay=self.probe_weight_decay,
+                batch_size=self.probe_batch_size,
+                patience=self.probe_patience,
+                random_state=self.random_state,
+            )
+        raise ValueError(f"Unsupported probe backend: {self.classifier_backend}")
+
+    def _predict_with_probe(
+        self,
+        train_features: List[torch.Tensor],
+        train_labels: List[int],
+        test_features: List[torch.Tensor],
+    ) -> List[int]:
+        """
+        Train a probe on frozen embeddings and return predictions for test embeddings.
+        """
+        x_train = self._features_to_matrix(train_features)
+        x_test = self._features_to_matrix(test_features)
+        y_train = np.asarray(train_labels, dtype=np.int64)
+
+        backend = self._create_probe_backend(
+            input_dim=x_train.shape[1],
+            num_classes=len(self.data_loader.get_classes()),
+        )
+        backend.fit(x_train, y_train)
+        y_pred = backend.predict(x_test)
+        return [int(v) for v in y_pred]
     
     def _get_features_cache_path(self) -> str:
         """
@@ -705,31 +790,35 @@ class FaultClassificationTester(BaseTester):
         # Standardize all train/test feature shapes to [channels, feature_dim]
         train_features = [self._standardize_feature_shape(f) for f in train_features]
         test_features = [self._standardize_feature_shape(f) for f in test_features]
-        fold_memory_bank = ClassificationMemoryBank()
-        fold_memory_bank.batch_add(train_features, train_labels)
-        
-        # Classify test samples using batch KNN (vectorized)
-        # Prepare batch tensor [B,C,D]
-        import numpy as np
-        from collections import Counter
-        batch_array = []
-        for feature in test_features:
-            feat_std = self._standardize_feature_shape(feature)
-            # Convert to numpy and ensure shape [C,D]
-            if isinstance(feat_std, torch.Tensor):
-                feat_np = feat_std.cpu().numpy()
-            else:
-                feat_np = np.array(feat_std)
-            batch_array.append(feat_np)
-        X = np.stack(batch_array, axis=0)  # [B,C,D]
+        if self.classifier_backend == 'knn':
+            fold_memory_bank = ClassificationMemoryBank()
+            fold_memory_bank.batch_add(train_features, train_labels)
 
-        # 使用分块KNN查询，控制内存使用
-        logger.info(f"Running chunked KNN query with chunk_size={self.chunk_size} for {len(test_features)} test samples")
-        topk_labels, _topk_dists = fold_memory_bank.knn_query_batch_chunked(
-            X, k=self.k, metric=self.metric, chunk_size=self.chunk_size
-        )
-        # Majority vote per row
-        y_pred = [Counter(row).most_common(1)[0][0] for row in topk_labels]
+            # Classify test samples using batch KNN (vectorized)
+            # Prepare batch tensor [B,C,D]
+            import numpy as np
+            from collections import Counter
+            batch_array = []
+            for feature in test_features:
+                feat_std = self._standardize_feature_shape(feature)
+                # Convert to numpy and ensure shape [C,D]
+                if isinstance(feat_std, torch.Tensor):
+                    feat_np = feat_std.cpu().numpy()
+                else:
+                    feat_np = np.array(feat_std)
+                batch_array.append(feat_np)
+            X = np.stack(batch_array, axis=0)  # [B,C,D]
+
+            # 使用分块KNN查询，控制内存使用
+            logger.info(f"Running chunked KNN query with chunk_size={self.chunk_size} for {len(test_features)} test samples")
+            topk_labels, _topk_dists = fold_memory_bank.knn_query_batch_chunked(
+                X, k=self.k, metric=self.metric, chunk_size=self.chunk_size
+            )
+            # Majority vote per row
+            y_pred = [Counter(row).most_common(1)[0][0] for row in topk_labels]
+        else:
+            logger.info(f"Training {self.classifier_backend} for fold {fold_idx + 1}...")
+            y_pred = self._predict_with_probe(train_features, train_labels, test_features)
         
         # Evaluate results for this fold
         fold_results = self.evaluate(test_labels, y_pred)
@@ -807,6 +896,7 @@ class FaultClassificationTester(BaseTester):
                 'f1_std': np.std(fold_f1s)
             },
             'config': {
+                'classifier_backend': self.classifier_backend,
                 'k': self.k,
                 'metric': self.metric,
                 'n_splits': self.n_splits,
@@ -928,6 +1018,7 @@ class FaultClassificationTester(BaseTester):
             'classes': classes,
             'classification_report': report,
             'config': {
+                'classifier_backend': self.classifier_backend,
                 'k': self.k,
                 'metric': self.metric,
                 'test_size': self.test_size,
@@ -980,6 +1071,7 @@ class FaultClassificationTester(BaseTester):
         
         # Configuration
         logger.info(f"\nConfiguration:")
+        logger.info(f"Classifier Backend: {results['config'].get('classifier_backend', 'knn')}")
         logger.info(f"K: {results['config']['k']}")
         logger.info(f"Metric: {results['config']['metric']}")
         logger.info(f"Test Size: {results['config']['test_size']}")
@@ -1030,6 +1122,7 @@ class FaultClassificationTester(BaseTester):
         
         # Configuration
         logger.info(f"\nConfiguration:")
+        logger.info(f"Classifier Backend: {results['config'].get('classifier_backend', 'knn')}")
         logger.info(f"K: {results['config']['k']}")
         logger.info(f"Metric: {results['config']['metric']}")
         logger.info(f"N Splits: {results['config']['n_splits']}")
@@ -1094,6 +1187,7 @@ class FaultClassificationTester(BaseTester):
         
         # Configuration
         logger.info(f"\nConfiguration:")
+        logger.info(f"Classifier Backend: {results['config'].get('classifier_backend', 'knn')}")
         logger.info(f"K: {results['config']['k']}")
         logger.info(f"Metric: {results['config']['metric']}")
         logger.info(f"Use LOOCV: {results['config']['use_loocv']}")
@@ -1145,8 +1239,11 @@ class FaultClassificationTester(BaseTester):
         results_dir = os.path.join('test_results', extractor_name, dataset_name)
         os.makedirs(results_dir, exist_ok=True)
         
-        # Generate filename without timestamp (user request)
-        task_name = "fault_classification"  # Task-specific name
+        # Keep historical naming for kNN; add backend suffix for probe runs to avoid overwrite
+        if self.classifier_backend == 'knn':
+            task_name = "fault_classification"
+        else:
+            task_name = f"fault_classification_{self.classifier_backend}"
         suffix = "_external" if self.config.get('use_external_test', False) else ""
         results_file = os.path.join(results_dir, f"{task_name}_{dataset_name}{suffix}.json")
         
@@ -1157,11 +1254,22 @@ class FaultClassificationTester(BaseTester):
         metadata = {
             'dataset': dataset_name,
             'feature_extractor': self.feature_extractor.__class__.__name__,
+            'classifier_backend': self.classifier_backend,
             'k': self.k,
             'metric': self.metric,
             'random_state': self.random_state,
             'feature_dim': getattr(self.feature_extractor, '_feature_dim', 'unknown')
         }
+        if self.classifier_backend in ['linear_probe', 'mlp_probe']:
+            metadata.update({
+                'probe_epochs': self.probe_epochs,
+                'probe_lr': self.probe_lr,
+                'probe_weight_decay': self.probe_weight_decay,
+                'probe_batch_size': self.probe_batch_size,
+                'probe_patience': self.probe_patience,
+                'mlp_hidden_dim': self.mlp_hidden_dim,
+                'mlp_dropout': self.mlp_dropout,
+            })
         
         # Add evaluation mode specific metadata
         if results.get('evaluation_mode') == 'k-fold':
@@ -1178,7 +1286,7 @@ class FaultClassificationTester(BaseTester):
             metadata.update({
                 'evaluation_mode': 'train-test',
                 'test_size': self.test_size,
-                'num_train_files': len(self.memory_bank.features),
+                'num_train_files': int(results.get('num_train_files', len(self.memory_bank.features))),
                 'num_test_files': len(results.get('y_true', []))
             })
         
@@ -1215,6 +1323,7 @@ class FaultClassificationTester(BaseTester):
             f.write(f"Dataset: {dataset_name}\n")
             f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"Feature Extractor: {self.feature_extractor.__class__.__name__}\n")
+            f.write(f"Classifier Backend: {self.classifier_backend}\n")
             f.write(f"K: {self.k}\n")
             f.write(f"Metric: {self.metric}\n")
             f.write(f"Random State: {self.random_state}\n")

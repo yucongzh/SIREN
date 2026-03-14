@@ -18,7 +18,7 @@ __all__ = [
     'DatasetConfig',
     'DCASEEvaluator',
     'MemoryBank',
-    'DCASETester'
+    'DCASETester',
     'FaultClassificationTester',
 ]
 

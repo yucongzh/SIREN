@@ -63,4 +63,18 @@ python test_fault_classification.py --dataset_root /path/to/IDMT-ISA-Compressed-
                                     --dataset_type iica \
                                     --use_kfold --n_splits 5
 
+# 6. Optional: probe backends on frozen embeddings
+# Linear probe example
+# python test_fault_classification.py --dataset_root /path/to/MAFAULDA \
+#                                     --extractor_name ${your_extractor_name}_extractor \
+#                                     --dataset_type mafaulda \
+#                                     --classifier_backend linear_probe \
+#                                     --use_kfold --n_splits 5
+#
+# MLP probe example
+# python test_fault_classification.py --dataset_root /path/to/MAFAULDA \
+#                                     --extractor_name ${your_extractor_name}_extractor \
+#                                     --dataset_type mafaulda \
+#                                     --classifier_backend mlp_probe \
+#                                     --use_kfold --n_splits 5
 

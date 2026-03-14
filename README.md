@@ -125,12 +125,20 @@ config = {
     "dataset_type": "mafaulda",    # "mafaulda", "cwru", "iiee", or "iica"
     "feature_extractor": feature_extractor,
     "extractor_name": "melspec_extractor",
+    "classifier_backend": "knn",    # "knn", "linear_probe", "mlp_probe"
     "k": 5,
     "metric": "euclidean",
     "use_kfold": True,              # set False to use train-test split
     "n_splits": 5,
     "use_loocv": False,             # set True to run LOOCV
-    "return_per_channel_knn": False
+    "return_per_channel_knn": False, # knn only
+    "probe_epochs": 100,
+    "probe_lr": 1e-3,
+    "probe_weight_decay": 1e-4,
+    "probe_batch_size": 64,
+    "probe_patience": 10,
+    "mlp_hidden_dim": 512,
+    "mlp_dropout": 0.2
 }
 tester = FaultClassificationTester(config)
 results = tester.run_evaluation()
@@ -144,6 +152,7 @@ python test_fault_classification.py \
     --dataset_root /path/to/MAFAULDA \
     --extractor_name ${your_extractor_name}_extractor \
     --dataset_type mafaulda \
+    --classifier_backend knn \
     --loocv --per_channel_knn
 
 # CWRU example
@@ -151,6 +160,26 @@ python test_fault_classification.py \
     --dataset_root /path/to/CWRU_Bearing_Dataset/CWRU-dataset \
     --extractor_name ${your_extractor_name}_extractor \
     --dataset_type cwru \
+    --classifier_backend linear_probe \
+    --use_kfold --n_splits 5
+
+# MAFAULDA + MLP probe (frozen embeddings)
+python test_fault_classification.py \
+    --dataset_root /path/to/MAFAULDA \
+    --extractor_name ${your_extractor_name}_extractor \
+    --dataset_type mafaulda \
+    --classifier_backend mlp_probe \
+    --use_kfold --n_splits 5 \
+    --probe_epochs 100 --probe_lr 1e-3 --probe_weight_decay 1e-4 \
+    --probe_batch_size 64 --probe_patience 10 \
+    --mlp_hidden_dim 512 --mlp_dropout 0.2
+
+# CWRU + kNN LOOCV
+python test_fault_classification.py \
+    --dataset_root /path/to/CWRU_Bearing_Dataset/CWRU-dataset \
+    --extractor_name ${your_extractor_name}_extractor \
+    --dataset_type cwru \
+    --classifier_backend knn \
     --loocv
 
 # IIEE (IDMT-ISA Electric Engine) example
@@ -158,6 +187,7 @@ python test_fault_classification.py \
     --dataset_root /path/to/IDMT-ISA-Electric-Engine \
     --extractor_name ${your_extractor_name}_extractor \
     --dataset_type iiee \
+    --classifier_backend linear_probe \
     --no_kfold \
     --external_test --group_by_condition
 
@@ -166,8 +196,14 @@ python test_fault_classification.py \
     --dataset_root /path/to/IDMT-ISA-Compressed-Air \
     --extractor_name ${your_extractor_name}_extractor \
     --dataset_type iica \
+    --classifier_backend mlp_probe \
     --use_kfold --n_splits 5
 ```
+
+Notes:
+- `knn` behavior is unchanged and remains the default backend.
+- `linear_probe` and `mlp_probe` train only lightweight heads on extracted embeddings.
+- LOOCV currently supports `knn` only.
 
 ### 4) Quick Evaluation Commands
 
