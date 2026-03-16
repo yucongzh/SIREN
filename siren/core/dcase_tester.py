@@ -41,6 +41,13 @@ from .evaluator import DCASEEvaluator
 from .base_extractor import BaseFeatureExtractor
 from .memory_bank.dcase_memory_bank import MemoryBank as DCASEMemoryBank
 from .memory_bank.classification_memory_bank import ClassificationMemoryBank
+from .dcase_adaptation import (
+    DCASELinearFeatureAdapter,
+    collect_merged_year_train_files,
+    build_year_label_mapping,
+    standardize_extractor_features,
+    save_adaptation_artifacts,
+)
 
 # Constants for multiprocessing configuration
 DEFAULT_CACHE_DIR = 'feature_cache'
@@ -255,7 +262,13 @@ class DCASETester(BaseTester):
                  device: str = None,
                  multiprocessing_enabled: bool = True,
                  cache_enabled: bool = False,
-                 cache_dir: str = DEFAULT_CACHE_DIR):
+                 cache_dir: str = DEFAULT_CACHE_DIR,
+                 enable_adaptation: bool = False,
+                 adaptation_dim: int = 256,
+                 adaptation_epochs: int = 10,
+                 adaptation_lr: float = 1e-3,
+                 adaptation_weight_decay: float = 1e-4,
+                 adaptation_batch_size: int = 64):
         # Initialize base class
         config = {
             'dataset_root': dataset_root,
@@ -265,7 +278,13 @@ class DCASETester(BaseTester):
             'device': device,
             'multiprocessing_enabled': multiprocessing_enabled,
             'cache_enabled': cache_enabled,
-            'cache_dir': cache_dir
+            'cache_dir': cache_dir,
+            'enable_adaptation': enable_adaptation,
+            'adaptation_dim': adaptation_dim,
+            'adaptation_epochs': adaptation_epochs,
+            'adaptation_lr': adaptation_lr,
+            'adaptation_weight_decay': adaptation_weight_decay,
+            'adaptation_batch_size': adaptation_batch_size,
         }
         super().__init__(config)
         """
@@ -289,6 +308,13 @@ class DCASETester(BaseTester):
         self.multiprocessing_enabled = multiprocessing_enabled
         self.cache_enabled = cache_enabled
         self.cache_dir = Path(cache_dir)
+        self.enable_adaptation = bool(enable_adaptation)
+        self.adaptation_dim = int(adaptation_dim)
+        self.adaptation_epochs = int(adaptation_epochs)
+        self.adaptation_lr = float(adaptation_lr)
+        self.adaptation_weight_decay = float(adaptation_weight_decay)
+        self.adaptation_batch_size = int(adaptation_batch_size)
+        self._active_adapter: Optional[DCASELinearFeatureAdapter] = None
         
         # Validate custom extractor
         if not os.path.exists(self.extractor_path):
@@ -308,7 +334,10 @@ class DCASETester(BaseTester):
         # Determine years to evaluate
         self.years_to_evaluate = self._get_years_to_evaluate()
         
-        logging.info(f"Initialized DCASETester for years: {self.years_to_evaluate}")
+        logging.info(
+            f"Initialized DCASETester for years: {self.years_to_evaluate}, "
+            f"adaptation_enabled={self.enable_adaptation}"
+        )
     
     def _check_datasets(self):
         """Check if required datasets exist."""
@@ -394,6 +423,10 @@ class DCASETester(BaseTester):
     def _create_config_for_year(self, year: int) -> Dict:
         """Create configuration for a specific year."""
         dataset_path = self.dataset_root / f"dcase{year}_t2"
+        year_dir_name = f"dcase{year}_t2"
+        if self.enable_adaptation:
+            # Keep adapted outputs/caches separated from raw ASD artifacts.
+            year_dir_name = f"dcase{year}_t2_adapted_{self.adaptation_dim}"
         
         # Base memory bank configuration
         memory_bank_config = {
@@ -414,7 +447,7 @@ class DCASETester(BaseTester):
         return {
             'dataset_root': str(dataset_path),
             'dataset_year': year,
-            'results_dir': str(self.results_dir / f"dcase{year}_t2"),
+            'results_dir': str(self.results_dir / year_dir_name),
             'device': self.device,
             'multiprocessing': {
                 'enabled': self.multiprocessing_enabled,
@@ -422,15 +455,133 @@ class DCASETester(BaseTester):
             },
             'feature_cache': {
                 'enabled': self.cache_enabled,
-                'cache_dir': str(self.cache_dir / f"dcase{year}_t2")
+                'cache_dir': str(self.cache_dir / year_dir_name)
             },
             'memory_bank': memory_bank_config,
+            'adaptation': {
+                'enabled': self.enable_adaptation,
+                'dim': self.adaptation_dim,
+                'epochs': self.adaptation_epochs,
+                'lr': self.adaptation_lr,
+                'weight_decay': self.adaptation_weight_decay,
+                'batch_size': self.adaptation_batch_size,
+            },
             'evaluation': {
                 'max_fpr': 0.1,
                 'save_detailed_results': True,
                 'save_summary': True
             }
         }
+
+    def _prepare_dcase_adaptation_for_year(self, year: int, config: Dict, data_loader: DCASEDataLoader) -> Optional[DCASELinearFeatureAdapter]:
+        """
+        Train (or load) a year-specific linear adaptation model on merged year train files.
+        """
+        adaptation_cfg = config.get('adaptation', {})
+        if not adaptation_cfg.get('enabled', False):
+            return None
+
+        logging.info(f"Preparing DCASE adaptation for year {year}...")
+
+        merged_train_files = collect_merged_year_train_files(data_loader)
+        if not merged_train_files:
+            raise RuntimeError(f"No merged train files found for DCASE {year} adaptation")
+
+        labels, label_to_id, label_ids = build_year_label_mapping(merged_train_files, year)
+
+        cache_dir = Path(config.get('feature_cache', {}).get('cache_dir', DEFAULT_CACHE_DIR))
+        artifact_dir = cache_dir / "adaptation"
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_path = artifact_dir / f"dcase{year}_adapter.pt"
+
+        adapter: Optional[DCASELinearFeatureAdapter] = None
+        loaded_from_cache = False
+        if config.get('feature_cache', {}).get('enabled', DEFAULT_CACHE_ENABLED) and checkpoint_path.exists():
+            try:
+                cached_adapter = DCASELinearFeatureAdapter.load(str(checkpoint_path), device=self.device)
+                if (
+                    cached_adapter.adaptation_dim == int(adaptation_cfg.get('dim', 256))
+                    and cached_adapter.num_classes == len(label_to_id)
+                ):
+                    adapter = cached_adapter
+                    loaded_from_cache = True
+                    logging.info(f"Loaded cached adaptation checkpoint: {checkpoint_path}")
+                else:
+                    logging.info("Cached adaptation checkpoint is incompatible with current setup; retraining adapter.")
+            except Exception as e:
+                logging.warning(f"Failed to load cached adaptation checkpoint ({checkpoint_path}): {e}")
+
+        if adapter is None:
+            extractor = load_extractor(self.extractor_path)
+            if not isinstance(extractor, BaseFeatureExtractor):
+                raise ValueError("custom_extractor must be an instance of BaseFeatureExtractor")
+
+            logging.info(
+                f"Extracting frozen embeddings for adaptation training: {len(merged_train_files)} files"
+            )
+            raw_features = extractor.extract_features_batch(merged_train_files)
+            train_embeddings = standardize_extractor_features(raw_features)
+
+            adapter = DCASELinearFeatureAdapter(
+                year=year,
+                input_dim=int(train_embeddings.shape[1]),
+                adaptation_dim=int(adaptation_cfg.get('dim', 256)),
+                label_to_id=label_to_id,
+                device=self.device,
+            )
+            train_info = adapter.fit(
+                features=train_embeddings,
+                label_ids=label_ids,
+                epochs=int(adaptation_cfg.get('epochs', 10)),
+                lr=float(adaptation_cfg.get('lr', 1e-3)),
+                weight_decay=float(adaptation_cfg.get('weight_decay', 1e-4)),
+                batch_size=int(adaptation_cfg.get('batch_size', 64)),
+            )
+            save_adaptation_artifacts(
+                adapter=adapter,
+                label_to_id=label_to_id,
+                train_files=merged_train_files,
+                train_labels=labels,
+                artifact_dir=str(artifact_dir),
+                year=year,
+                train_info=train_info,
+            )
+            logging.info(
+                f"DCASE adaptation trained for year {year}: input_dim={adapter.input_dim}, "
+                f"adaptation_dim={adapter.adaptation_dim}, classes={adapter.num_classes}"
+            )
+
+        # Keep a summary copy in results directory for easy inspection.
+        result_artifact_dir = Path(config['results_dir']) / "adaptation"
+        result_artifact_dir.mkdir(parents=True, exist_ok=True)
+        save_adaptation_artifacts(
+            adapter=adapter,
+            label_to_id=adapter.label_to_id,
+            train_files=merged_train_files,
+            train_labels=labels,
+            artifact_dir=str(result_artifact_dir),
+            year=year,
+            train_info={
+                "loaded_from_cache": loaded_from_cache,
+                "num_samples": len(merged_train_files),
+                "input_dim": adapter.input_dim,
+                "adaptation_dim": adapter.adaptation_dim,
+                "num_classes": adapter.num_classes,
+            },
+        )
+
+        return adapter
+
+    def _apply_adaptation_if_enabled(self, features_tensor: torch.Tensor, config: Dict) -> torch.Tensor:
+        """
+        Project raw extractor features into adapted features when adaptation is enabled.
+        """
+        adaptation_cfg = config.get('adaptation', {})
+        if not adaptation_cfg.get('enabled', False):
+            return features_tensor
+        if self._active_adapter is None:
+            raise RuntimeError("Adaptation is enabled but no active adapter is available")
+        return self._active_adapter.transform_tensor(features_tensor)
     
     def evaluate_year(self, year: int):
         """Evaluate a specific year."""
@@ -447,6 +598,13 @@ class DCASETester(BaseTester):
             "dev": {},
             "eval": {}
         }
+
+        # Optional auxiliary adaptation stage (DCASE-only).
+        self._active_adapter = self._prepare_dcase_adaptation_for_year(year, config, data_loader)
+        if self._active_adapter is not None:
+            logging.info(
+                f"Using adapted features for ASD: projected_dim={self._active_adapter.adaptation_dim}"
+            )
         
         # Build memory banks
         self._build_memory_banks_for_year(year, config, data_loader, memory_banks)
@@ -458,11 +616,18 @@ class DCASETester(BaseTester):
         self._evaluate_dataset_for_year(year, config, data_loader, memory_banks, 'eval')
 
         # Evaluate existing scores
-        self._evaluate_existing_scores(Path(config['results_dir']).parent, year)
+        self._evaluate_existing_scores(
+            Path(config['results_dir']).parent,
+            year,
+            year_dir_override=config['results_dir'],
+        )
+
+        # Clear active adapter after this year.
+        self._active_adapter = None
         
         logging.info(f"Completed evaluation for DCASE {year}")
     
-    def _evaluate_existing_scores(self, scores_root_dir: str, year: int = None):
+    def _evaluate_existing_scores(self, scores_root_dir: str, year: int = None, year_dir_override: Optional[str] = None):
         """
         Evaluate existing score files using the official DCASE evaluation method.
         
@@ -478,7 +643,7 @@ class DCASETester(BaseTester):
         logging.info(f"Detected/Using DCASE year: {year}")
         
         # 1. Load score files (dev and eval separately)
-        dev_scores, eval_scores = self._load_score_files(scores_root_dir, year)
+        dev_scores, eval_scores = self._load_score_files(scores_root_dir, year, year_dir_override=year_dir_override)
         
         # 2. Build evaluation mapping (dev and eval separately)
         dev_mapping = self._build_evaluation_mapping(dev_scores, 'dev', year)
@@ -524,7 +689,7 @@ class DCASETester(BaseTester):
         logging.info(f"   Aggregation method: {dev_overall['aggregation_method']}")
         
         # Save results to CSV (TODO: implement)
-        self._save_evaluation_results_to_csv(results, scores_root_dir, year)
+        self._save_evaluation_results_to_csv(results, scores_root_dir, year, year_dir_override=year_dir_override)
         
         return results
     
@@ -572,7 +737,7 @@ class DCASETester(BaseTester):
         logging.info(f"Auto-detected DCASE year: {detected_year}")
         return detected_year
     
-    def _load_score_files(self, scores_root_dir: str, year: int) -> tuple:
+    def _load_score_files(self, scores_root_dir: str, year: int, year_dir_override: Optional[str] = None) -> tuple:
         """
         Load dev and eval score files for a specific year.
         
@@ -586,7 +751,7 @@ class DCASETester(BaseTester):
         """
         import os
         
-        year_dir = os.path.join(scores_root_dir, f"dcase{year}_t2")
+        year_dir = year_dir_override if year_dir_override is not None else os.path.join(scores_root_dir, f"dcase{year}_t2")
         if not os.path.exists(year_dir):
             raise ValueError(f"Year directory not found: {year_dir}")
         
@@ -1100,7 +1265,7 @@ class DCASETester(BaseTester):
             'breakdown': breakdown
         }
     
-    def _save_evaluation_results_to_csv(self, results: dict, scores_root_dir: str, year: int):
+    def _save_evaluation_results_to_csv(self, results: dict, scores_root_dir: str, year: int, year_dir_override: Optional[str] = None):
         """
         Save evaluation results to CSV files in the scores directory.
         
@@ -1113,7 +1278,7 @@ class DCASETester(BaseTester):
         import pandas as pd
         
         # Create output directory structure
-        year_dir = os.path.join(scores_root_dir, f"dcase{year}_t2")
+        year_dir = year_dir_override if year_dir_override is not None else os.path.join(scores_root_dir, f"dcase{year}_t2")
         csv_output_dir = os.path.join(year_dir, "evaluation_results")
         os.makedirs(csv_output_dir, exist_ok=True)
         
@@ -1351,6 +1516,9 @@ class DCASETester(BaseTester):
         
         # Check multiprocessing configuration
         multiprocessing_enabled = config.get('multiprocessing', {}).get('enabled', DEFAULT_MULTIPROCESSING_ENABLED)
+        if config.get('adaptation', {}).get('enabled', False) and multiprocessing_enabled:
+            logging.info("Adaptation enabled: using sequential memory-bank construction to apply adapted features.")
+            multiprocessing_enabled = False
         
         # Step 1: Process dev train data
         logging.info("Step 1: Processing dev train data...")
@@ -1497,6 +1665,7 @@ class DCASETester(BaseTester):
                         raise ValueError(f"Unsupported feature shape in DCASE build: {t.shape}")
                     std_features.append(t)
                 features_tensor = torch.stack(std_features)
+                features_tensor = self._apply_adaptation_if_enabled(features_tensor, config)
                 
                 # Group features by section and domain (source/target) for DCASE 2021+
                 if config['dataset_year'] == 2020:
@@ -1565,6 +1734,9 @@ class DCASETester(BaseTester):
         multiprocessing_config = config.get('multiprocessing', {})
         multiprocessing_enabled = multiprocessing_config.get('enabled', True)
         num_processes = multiprocessing_config.get('num_processes', mp.cpu_count())
+        if config.get('adaptation', {}).get('enabled', False) and multiprocessing_enabled:
+            logging.info("Adaptation enabled: using sequential evaluation to apply adapted features.")
+            multiprocessing_enabled = False
         
         # Results dictionary
         results_dict = {}
@@ -1633,6 +1805,7 @@ class DCASETester(BaseTester):
                         raise ValueError(f"Unsupported feature shape in DCASE seq eval: {t.shape}")
                     std_features.append(t)
                 test_features_tensor = torch.stack(std_features)
+                test_features_tensor = self._apply_adaptation_if_enabled(test_features_tensor, config)
                 
                 # Save test features to cache
                 if cache_enabled and not os.path.exists(test_cache_file):
