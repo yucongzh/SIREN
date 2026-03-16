@@ -62,6 +62,24 @@ def load_extractor(extractor_path: str):
     extractor = feature_extractor_module.FeatureExtractor()
     return extractor
 
+
+def _apply_worker_adaptation_projection(features_tensor: torch.Tensor, adaptation_projection: Optional[Dict]) -> torch.Tensor:
+    """
+    Apply adaptation projection in multiprocessing workers when enabled.
+    """
+    if adaptation_projection is None:
+        return features_tensor
+
+    weight = adaptation_projection.get('weight')
+    bias = adaptation_projection.get('bias')
+    if weight is None:
+        raise ValueError("Invalid adaptation projection payload: missing weight")
+
+    x = features_tensor.float()
+    w = weight.float()
+    b = None if bias is None else bias.float()
+    return torch.nn.functional.linear(x, w, b)
+
 def _extract_features_for_machine_type_worker(args_tuple):
     """
     Worker function for multiprocessing feature extraction.
@@ -72,7 +90,7 @@ def _extract_features_for_machine_type_worker(args_tuple):
     Returns:
         dict: Dictionary containing machine_type, memory_bank, and cache_file_path
     """
-    machine_type, dataset_type, train_files, device, config, extractor_path = args_tuple
+    machine_type, dataset_type, train_files, device, config, extractor_path, adaptation_projection = args_tuple
     
     try:
         # Import and initialize custom extractor in this process
@@ -96,6 +114,7 @@ def _extract_features_for_machine_type_worker(args_tuple):
                 raise ValueError(f"Unsupported feature shape in DCASE worker: {t.shape}")
             std_features.append(t)
         features_tensor = torch.stack(std_features) # (num_files, feature_dim)
+        features_tensor = _apply_worker_adaptation_projection(features_tensor, adaptation_projection)
         
         # Group features by domain/section
         domain_groups = {}
@@ -196,7 +215,7 @@ def _evaluate_machine_type_worker(args_tuple):
         Tuple: (machine_type, results_dict_entry, scores_with_filenames)
     """
     (machine_type, test_files_with_labels, dataset_config, 
-     device, config, cache_dir, cache_enabled, extractor_path) = args_tuple
+     device, config, cache_dir, cache_enabled, extractor_path, adaptation_projection) = args_tuple
     
     try:
         print(f"\nEvaluating {dataset_config.name} {machine_type}...")
@@ -229,6 +248,7 @@ def _evaluate_machine_type_worker(args_tuple):
                     raise ValueError(f"Unsupported feature shape in DCASE eval worker: {t.shape}")
                 std_features.append(t)
             test_features_tensor = torch.stack(std_features)
+            test_features_tensor = _apply_worker_adaptation_projection(test_features_tensor, adaptation_projection)
             
             # Save test features to cache
             if cache_enabled and not os.path.exists(test_cache_file):
@@ -583,6 +603,22 @@ class DCASETester(BaseTester):
         if self._active_adapter is None:
             raise RuntimeError("Adaptation is enabled but no active adapter is available")
         return self._active_adapter.transform_tensor(features_tensor)
+
+    def _get_worker_adaptation_projection(self, config: Dict) -> Optional[Dict]:
+        """
+        Build a lightweight projection payload for multiprocessing workers.
+        """
+        adaptation_cfg = config.get('adaptation', {})
+        if not adaptation_cfg.get('enabled', False):
+            return None
+        if self._active_adapter is None:
+            raise RuntimeError("Adaptation is enabled but no active adapter is available")
+
+        projection = self._active_adapter.model.projection
+        return {
+            'weight': projection.weight.detach().cpu(),
+            'bias': None if projection.bias is None else projection.bias.detach().cpu(),
+        }
     
     def evaluate_year(self, year: int):
         """Evaluate a specific year."""
@@ -1517,9 +1553,6 @@ class DCASETester(BaseTester):
         
         # Check multiprocessing configuration
         multiprocessing_enabled = config.get('multiprocessing', {}).get('enabled', DEFAULT_MULTIPROCESSING_ENABLED)
-        if config.get('adaptation', {}).get('enabled', False) and multiprocessing_enabled:
-            logging.info("Adaptation enabled: using sequential memory-bank construction to apply adapted features.")
-            multiprocessing_enabled = False
         
         # Step 1: Process dev train data
         logging.info("Step 1: Processing dev train data...")
@@ -1544,6 +1577,7 @@ class DCASETester(BaseTester):
                                                       data_loader: DCASEDataLoader, memory_banks: Dict):
         """Build memory bank using multiprocessing."""
         dataset_config = data_loader.get_dataset_config(dataset_type)
+        adaptation_projection = self._get_worker_adaptation_projection(config)
         multiprocessing_args = []
         
         for machine_type in machine_types:
@@ -1563,7 +1597,7 @@ class DCASETester(BaseTester):
                 logging.info(f"  {dataset_type.capitalize()} train files: {len(train_files)}")
                 multiprocessing_args.append((
                     machine_type, dataset_type, train_files, 
-                    self.device, config, self.extractor_path
+                    self.device, config, self.extractor_path, adaptation_projection
                 ))
             else:
                 logging.warning(f"No training files found for {machine_type}")
@@ -1735,9 +1769,6 @@ class DCASETester(BaseTester):
         multiprocessing_config = config.get('multiprocessing', {})
         multiprocessing_enabled = multiprocessing_config.get('enabled', True)
         num_processes = multiprocessing_config.get('num_processes', mp.cpu_count())
-        if config.get('adaptation', {}).get('enabled', False) and multiprocessing_enabled:
-            logging.info("Adaptation enabled: using sequential evaluation to apply adapted features.")
-            multiprocessing_enabled = False
         
         # Results dictionary
         results_dict = {}
@@ -1864,6 +1895,7 @@ class DCASETester(BaseTester):
                                           cache_dir: str, cache_enabled: bool, results_dict: Dict, 
                                           num_processes: int, dataset_type: str, config: Dict, memory_banks: Dict):
         """Evaluate machine types in parallel using multiprocessing."""
+        adaptation_projection = self._get_worker_adaptation_projection(config)
         # Prepare arguments for multiprocessing
         multiprocessing_args = []
         for machine_type in machine_types:
@@ -1872,7 +1904,7 @@ class DCASETester(BaseTester):
                 continue
                 
             args_tuple = (machine_type, test_files_with_labels, dataset_config, 
-                         self.device, config, cache_dir, cache_enabled, self.extractor_path)
+                         self.device, config, cache_dir, cache_enabled, self.extractor_path, adaptation_projection)
             multiprocessing_args.append(args_tuple)
         
         if not multiprocessing_args:
