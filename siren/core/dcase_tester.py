@@ -502,6 +502,7 @@ class DCASETester(BaseTester):
                 if (
                     cached_adapter.adaptation_dim == int(adaptation_cfg.get('dim', 256))
                     and cached_adapter.num_classes == len(label_to_id)
+                    and cached_adapter.label_to_id == label_to_id
                 ):
                     adapter = cached_adapter
                     loaded_from_cache = True
